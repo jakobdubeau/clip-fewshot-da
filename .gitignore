@@ -1,0 +1,37 @@
+# Images and raw datasets (only split/index CSVs and class maps are tracked)
+data/raw/
+data/images/
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.webp
+*.zip
+*.tar
+*.tar.gz
+
+# Feature caches
+cache/
+runs/feats/
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.pkl
+
+# Checkpoints and run outputs
+runs/
+runs_smoke/
+exp/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
