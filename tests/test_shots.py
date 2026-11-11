@@ -87,6 +87,14 @@ def test_save_load_roundtrip(tmp_path):
         load_shots("officehome", "Art", 1, ks=(1, 20), shots_dir=tmp_path)
 
 
+def test_draw_is_pinned():
+    draw = draw_shots("domainnet126", "painting", seed=1)
+    assert draw["shots"]["1"][:5] == [18716, 18866, 19126, 19286, 19711], (
+        "The draw algorithm changed (NumPy version or seeding). The committed shots/ "
+        "files are still the source of truth, so do NOT redraw them."
+    )
+
+
 @pytest.mark.parametrize("ks", [(1, 2.5), (0, 1), (), ("3",), (True,)])
 def test_rejects_bad_ks(ks, tmp_path):
     with pytest.raises((ValueError, TypeError)):
