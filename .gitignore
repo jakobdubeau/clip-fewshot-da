@@ -30,6 +30,9 @@ checkpoints/
 *.safetensors
 *.bin
 
+# Machine-specific config
+config.toml
+
 # Python / tooling
 .venv/
 __pycache__/

@@ -1,0 +1,3 @@
+# Copy to config.toml (git-ignored) and edit for this machine.
+# Folder that the rel_path column of data/index/<dataset>.csv is relative to.
+image_root = "C:/path/to/data/resized"
