@@ -1,0 +1,9 @@
+# CUDA 13.2 builds of torch/torchvision
+--extra-index-url https://download.pytorch.org/whl/cu132
+numpy==2.3.0
+pillow==11.2.1
+pytest==9.0.3
+torch==2.13.0+cu132
+# Not imported directly: CLIPImageProcessor's backend
+torchvision==0.28.0+cu132
+transformers==5.19.0
