@@ -27,9 +27,6 @@ TEMPLATES["product"] = ["a product photo of a {}.", "a photo of a {}.",
 DOMAIN_TYPE["real"] = "real"
 DOMAIN_TYPE["Product"] = "product"
 
-# Plain prompt (no period).
-PROMPT = "a photo of a {}"
-
 
 # Bad grammar ("a ant", "a the eiffel tower", "tv") is kept on purpose. Do not fix it here.
 def clean(c):
@@ -41,13 +38,9 @@ def load_classes(dataset, index_dir=INDEX_DIR):
         return json.load(f)
 
 
-def prompts_for(dataset, domain, mode, index_dir=INDEX_DIR):
-    """One list of prompts per class, in class-index order. mode is "aware" or "plain"."""
+def prompts_for(dataset, domain, index_dir=INDEX_DIR):
+    """One list of domain-aware prompts per class, in class-index order."""
     classes = load_classes(dataset, index_dir)
-    if mode == "plain":
-        return [[PROMPT.format(clean(c))] for c in classes]
-    if mode != "aware":
-        raise ValueError(f"mode must be 'aware' or 'plain', got {mode!r}")
     if domain not in DOMAIN_TYPE:
         raise ValueError(f"no templates for domain {domain!r}; have {sorted(DOMAIN_TYPE)}")
     tm = TEMPLATES[DOMAIN_TYPE[domain]]
