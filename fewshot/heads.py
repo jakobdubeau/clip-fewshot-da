@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fewshot.clip_model import MODEL_ID, REVISION, get_device, load_model
-from fewshot.evaluate import balanced_accuracy, split_rows, zero_shot
+from fewshot.evaluate import NO_TEST, balanced_accuracy, check_test_allowed, split_rows, zero_shot
 from fewshot.features import index_path, load_features
 from fewshot.prompts import load_classes
 from fewshot.shots import file_sha256, split_path
@@ -50,7 +50,6 @@ EVAL_PAIRS = [
     ("officehome", "Product", "Clipart"), ("officehome", "RealWorld", "Clipart"),
 ]
 DEV_PAIRS = [("officehome", "Art", "Product")]
-NO_TEST = {("officehome", "Art"), ("officehome", "RealWorld")}
 ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
@@ -216,8 +215,7 @@ def blend_update(T_target, T_source, S, alpha):
 
 
 def guarded_test_rows(dataset, domain):
-    if (dataset, domain) in NO_TEST:
-        raise ValueError(f"{dataset}/{domain} is a confirmation target; no test accuracy on it")
+    check_test_allowed(dataset, domain)
     return split_rows(dataset, domain, "test")
 
 

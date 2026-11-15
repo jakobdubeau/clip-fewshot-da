@@ -13,8 +13,15 @@ from fewshot.text_head import build_text_head
 TARGETS = [
     ("domainnet126", "sketch"), ("domainnet126", "clipart"), ("domainnet126", "painting"),
     ("domainnet126x", "quickdraw"), ("domainnet126x", "infograph"),
-    ("officehome", "Clipart"), ("officehome", "Product"), ("officehome", "Art"), ("officehome", "RealWorld"),
+    ("officehome", "Clipart"), ("officehome", "Product"),
 ]
+# Confirmation targets: no test accuracy is computed on them anywhere.
+NO_TEST = {("officehome", "Art"), ("officehome", "RealWorld")}
+
+
+def check_test_allowed(dataset, domain):
+    if (dataset, domain) in NO_TEST:
+        raise ValueError(f"{dataset}/{domain} is a confirmation target; no test accuracy on it")
 
 
 def accuracy(y_true, y_pred):
@@ -46,6 +53,8 @@ def split_rows(dataset, domain, split):
 
 
 def zero_shot(dataset, domain, split="test", features=None):
+    if split == "test":
+        check_test_allowed(dataset, domain)
     ids, y = split_rows(dataset, domain, split)
     X = load_features(dataset) if features is None else features
     W = build_text_head(dataset, domain)

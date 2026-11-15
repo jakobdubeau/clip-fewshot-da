@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from fewshot.evaluate import accuracy, balanced_accuracy, split_rows
+from fewshot.evaluate import TARGETS, accuracy, balanced_accuracy, split_rows, zero_shot
 
 
 def test_accuracy():
@@ -29,8 +29,16 @@ def test_empty_raises():
 
 
 def test_split_rows_are_test_rows_of_domain():
-    ids, y = split_rows("officehome", "Art", "test")
+    ids, y = split_rows("officehome", "Product", "test")
     assert len(ids) == len(y) > 0
     assert len(set(ids.tolist())) == len(ids)
     with pytest.raises(ValueError, match="no test rows"):
         split_rows("officehome", "art", "test")
+
+
+@pytest.mark.parametrize("domain", ["Art", "RealWorld"])
+def test_zero_shot_refuses_confirmation_targets(domain):
+    # Raises before any features or text head are loaded.
+    with pytest.raises(ValueError, match="confirmation target"):
+        zero_shot("officehome", domain)
+    assert ("officehome", domain) not in TARGETS
