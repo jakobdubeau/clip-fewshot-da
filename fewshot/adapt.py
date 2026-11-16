@@ -169,6 +169,16 @@ def choose(rows):
     return {K: select(method_scores(rows, K, SCORED)) for K in KS}
 
 
+def select_alpha(rows, chosen):
+    """Per blend alpha: balanced acc at each K's chosen (lr, steps), mean over seeds, then over K.
+
+    Returns (selected alpha, {alpha: mean}). Highest mean wins; exact ties go to the smaller alpha.
+    """
+    means = {a: float(np.mean([method_scores(rows, K, [("blend", a)])[chosen[K]] for K in sorted(chosen)]))
+             for a in ALPHAS}
+    return max(means, key=lambda a: (means[a], -a)), means
+
+
 def print_summary(rows):
     zs = next(r for r in rows if r["method"] == "zero_shot")
     print(f"\nzero-shot (no training): balanced acc {100 * zs['balanced_acc']:.2f}")
@@ -198,13 +208,42 @@ def print_summary(rows):
     return chosen
 
 
-def write_config(chosen, path=CONFIG_PATH):
+EDGE_DECISION = [
+    "Every chosen point is on the grid edge (steps = 400; for K=1 also lr = 1e-4). Accepted,",
+    "grid not extended: the steps gain 200->400 is under 0.1 points at every K, and higher lr",
+    "at fewer steps (roughly equal total movement) already scores lower, so the best region",
+    "is not beyond the grid.",
+]
+ROBUSTNESS = {"lr": 1e-3, "steps": 400,
+              "pairs": ["domainnet126x real->quickdraw", "officehome Product->Clipart"]}
+
+
+def write_config(chosen, scores, alpha, alpha_means, path=CONFIG_PATH):
+    """chosen: K -> (lr, steps); scores: K -> score of the chosen point (fraction);
+    alpha, alpha_means: the output of select_alpha."""
     lines = ["# Chosen on the dev pair (officehome Art -> Product) only.",
              "# Do not change after evaluation runs start.",
+             "#",
+             *(f"# {line}" for line in EDGE_DECISION),
              'optimizer = "Adam"', "weight_decay = 0.0", 'batch = "full"', "reset_scale = true", ""]
     for K in sorted(chosen):
         lr, steps = chosen[K]
-        lines += [f"[K.{K}]", f"lr = {lr!r}", f"steps = {steps}", ""]
+        lines += [f"[K.{K}]",
+                  f"# dev score (mean balanced acc over 5 blends and S, seeds 1-5): {100 * scores[K]:.2f}",
+                  f"lr = {lr!r}", f"steps = {steps}", ""]
+    lines += ["# Second fixed schedule from the plan, for real -> quickdraw and Product -> Clipart only.",
+              "# Chosen before any evaluation run; deliberately more aggressive than the dev choice.",
+              "# Same lr and steps for every K.",
+              "[robustness]",
+              f"lr = {ROBUSTNESS['lr']!r}", f"steps = {ROBUSTNESS['steps']}",
+              "pairs = [" + ", ".join(f'"{p}"' for p in ROBUSTNESS["pairs"]) + "]", ""]
+    lines += ["# Chosen on the dev pair (officehome Art -> Product) only, before any evaluation run.",
+              "# Rule: for each blend alpha, balanced acc at each K's chosen (lr, steps), mean over",
+              "# seeds 1-5, then over K = 1, 3, 5, 10; highest mean wins, exact ties to the smaller alpha.",
+              "# Means (balanced acc, %): "
+              + ", ".join(f"alpha={a:g}: {100 * m:.4f}" for a, m in sorted(alpha_means.items())),
+              "[selection]",
+              f"selected_alpha = {float(alpha)!r}", ""]
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -216,7 +255,10 @@ if __name__ == "__main__":
     if cmd == "dev-grid":
         print_summary(run_dev_grid())
     elif cmd == "write-config":
-        chosen = choose(read_rows())
-        print(f"wrote {write_config(chosen)}: " + ", ".join(f"K={K} lr={lr:g} steps={s}" for K, (lr, s) in chosen.items()))
+        rows = read_rows()
+        chosen = choose(rows)
+        scores = {K: method_scores(rows, K, SCORED)[chosen[K]] for K in KS}
+        alpha, alpha_means = select_alpha(rows, chosen)
+        print(f"wrote {write_config(chosen, scores, alpha, alpha_means)}: selected_alpha={alpha:g}, " + ", ".join(f"K={K} lr={lr:g} steps={s}" for K, (lr, s) in chosen.items()))
     else:
         sys.exit("usage: python -m fewshot.adapt dev-grid|write-config")

@@ -166,12 +166,49 @@ def test_rows_round_trip(tmp_path):
 
 def test_write_config_round_trips(tmp_path):
     chosen = {1: (3e-4, 50), 3: (1e-3, 100), 5: (1e-3, 200), 10: (3e-3, 400)}
-    path = A.write_config(chosen, tmp_path / "c.toml")
+    scores = {1: 0.9092, 3: 0.9241, 5: 0.9348, 10: 0.9508}
+    means = {0.0: 0.9, 0.25: 0.91234567, 0.5: 0.91, 0.75: 0.9, 1.0: 0.89}
+    path = A.write_config(chosen, scores, 0.25, means, tmp_path / "c.toml")
     text = path.read_text(encoding="utf-8")
     assert "dev pair (officehome Art -> Product) only" in text and "Do not change" in text
+    assert "grid not extended" in text and "dev score" in text and "90.92" in text
     cfg = tomllib.loads(text)
     assert cfg["optimizer"] == "Adam" and cfg["weight_decay"] == 0.0 and cfg["reset_scale"] is True
     assert {int(k): (v["lr"], v["steps"]) for k, v in cfg["K"].items()} == chosen
+    assert cfg["robustness"] == {"lr": 1e-3, "steps": 400,
+                                 "pairs": ["domainnet126x real->quickdraw", "officehome Product->Clipart"]}
+    assert cfg["selection"] == {"selected_alpha": 0.25}
+    assert "alpha=0.25: 91.2346" in text and "before any evaluation run" in text
+
+
+def alpha_rows(acc_by_alpha, chosen, other=0.0):
+    """Blend rows for 2 seeds per K: acc_by_alpha[a][K] at the chosen point, `other` elsewhere."""
+    rows = []
+    for K, point in chosen.items():
+        for a in A.ALPHAS:
+            for seed in (1, 2):
+                for p in (point, (3e-3, 25)):
+                    rows.append(dict(method="blend", alpha=a, K=K, seed=seed, lr=p[0], steps=p[1],
+                                     balanced_acc=acc_by_alpha[a][K] if p == point else other))
+    return rows
+
+
+def test_select_alpha_averages_at_chosen_points():
+    chosen = {1: (1e-4, 400), 3: (3e-4, 400)}
+    acc = {a: {1: 0.5, 3: 0.5} for a in A.ALPHAS}
+    acc[0.75] = {1: 0.4, 3: 0.9}  # mean 0.65: best
+    acc[0.5] = {1: 0.9, 3: 0.3}   # mean 0.6
+    alpha, means = A.select_alpha(alpha_rows(acc, chosen, other=1.0), chosen)  # other points ignored
+    assert alpha == 0.75 and means[0.75] == pytest.approx(0.65) and means[0.5] == pytest.approx(0.6)
+
+
+def test_select_alpha_exact_tie_goes_to_smaller_alpha():
+    chosen = {1: (1e-4, 400), 3: (3e-4, 400)}
+    acc = {a: {1: 0.5, 3: 0.5} for a in A.ALPHAS}
+    acc[0.5] = acc[1.0] = {1: 0.7, 3: 0.7}
+    assert A.select_alpha(alpha_rows(acc, chosen), chosen)[0] == 0.5
+    acc[0.25] = {1: 0.7, 3: 0.7}
+    assert A.select_alpha(alpha_rows(acc, chosen), chosen)[0] == 0.25
 
 
 def test_grid_is_dev_pair_only():
