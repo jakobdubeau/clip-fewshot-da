@@ -114,14 +114,14 @@ def run_dev_grid(out_csv=GRID_CSV):
     return rows
 
 
-def write_rows(rows, path):
+def write_rows(rows, path, fields=CSV_FIELDS):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         for r in rows:
-            w.writerow({k: ("" if r[k] is None else r[k]) for k in CSV_FIELDS})
+            w.writerow({k: ("" if r[k] is None else r[k]) for k in fields})
 
 
 def read_rows(path=GRID_CSV):
