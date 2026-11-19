@@ -9,21 +9,30 @@ weights and puts a fresh LoRA on top. src_alpha is the source-retention knob (ho
 the source adapter is kept); lora_scale is LoRA's own fixed factor. They are separate things.
 
 Training: the fresh LoRA, the head's W and its log_s are trained, nothing else. Images go
-through a random resized crop and a horizontal flip; evaluation uses the pinned
-CLIPImageProcessor, exactly as the feature cache does, and runs in fp32.
+through a random resized crop and a horizontal flip. Evaluation uses the pinned
+CLIPImageProcessor in fp32: its resize and center crop are cached once as uint8 (before
+normalization, lossless) and its own rescale-and-normalize runs on the GPU per batch.
 """
+import copy
+import functools
+import hashlib
+import json
 import math
 import numbers
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image
 from torchvision import transforms as T
 
-from fewshot.clip_model import get_device, load_model, load_processor
-from fewshot.features import NUM_WORKERS, ImageDataset, image_root
+from fewshot.clip_model import MODEL_ID, REVISION, get_device, load_model, load_processor
+from fewshot.evaluate import check_test_allowed, split_rows
+from fewshot.features import NUM_WORKERS, image_root, index_path, read_index
 from fewshot.heads import CosineHead, clip_logit_scale
+from fewshot.shots import file_sha256
 
 RANK = 8
 LORA_SCALE = 1.0
@@ -31,8 +40,10 @@ TARGETS = ("q_proj", "v_proj")
 BATCH_SIZE = 64
 EVAL_BATCH_SIZE = 256
 CROP_SCALE = (0.5, 1.0)
+EVAL_CACHE_DIR = Path("cache/eval_images")
 
 
+# ---------------------------------------------------------------- LoRA layer
 class LoRALinear(nn.Module):
     """out = base(x) + scale * B(A(x)), with base frozen."""
 
@@ -122,6 +133,7 @@ def merge(model, adapter, src_alpha):
         m.reset()
 
 
+# ---------------------------------------------------------------- model
 class LoRAClassifier(nn.Module):
     """CLIP image encoder (with LoRA) -> projected features -> CosineHead."""
 
@@ -137,11 +149,22 @@ class LoRAClassifier(nn.Module):
         return self.head(self.features(x).float())
 
 
+@functools.cache
+def _template():
+    """The pinned CLIP, loaded from disk once per process and kept on the CPU."""
+    return load_model("cpu")
+
+
+@functools.cache
+def processor():
+    return load_processor()
+
+
 def build(W_init, seed, adapter=None, src_alpha=0.0, device=None):
-    """Fresh pinned CLIP + LoRA, optionally with src_alpha of a source adapter merged in, a fresh
-    LoRA (seeded) on top, and a CosineHead from W_init with s reset to CLIP's scale."""
+    """A copy of the pinned CLIP + LoRA, optionally with src_alpha of a source adapter merged in,
+    a fresh LoRA (seeded) on top, and a CosineHead from W_init with s reset to CLIP's scale."""
     device = device or get_device()
-    clip = load_model(device)
+    clip = copy.deepcopy(_template()).to(device)
     add_lora(clip)
     if adapter is not None:
         merge(clip, adapter, src_alpha)
@@ -150,27 +173,139 @@ def build(W_init, seed, adapter=None, src_alpha=0.0, device=None):
     return LoRAClassifier(clip, head).eval()
 
 
-def train_transform(processor):
-    size = processor.crop_size["height"]
-    return T.Compose([
-        T.RandomResizedCrop(size, scale=CROP_SCALE, interpolation=T.InterpolationMode.BICUBIC),
-        T.RandomHorizontalFlip(),
-        T.ToTensor(),
-        T.Normalize(processor.image_mean, processor.image_std),
-    ])
+# ---------------------------------------------------------------- evaluation images
+class RawEvalImages(torch.utils.data.Dataset):
+    """The processor's resize + center crop only, as uint8 (no rescale or normalize)."""
 
-
-class LabeledImages(torch.utils.data.Dataset):
-    def __init__(self, root, rel_paths, labels, transform):
-        self.root, self.rel_paths, self.labels, self.transform = root, rel_paths, labels, transform
+    def __init__(self, root, rel_paths):
+        self.root, self.rel_paths = Path(root), rel_paths
 
     def __len__(self):
         return len(self.rel_paths)
 
     def __getitem__(self, i):
-        from PIL import Image
         with Image.open(self.root / self.rel_paths[i]) as im:
-            return self.transform(im.convert("RGB")), int(self.labels[i])
+            x = processor()(images=im.convert("RGB"), return_tensors="pt",
+                            do_rescale=False, do_normalize=False)["pixel_values"][0]
+        if x.dtype != torch.uint8:
+            raise TypeError(f"expected uint8 crops from the processor, got {x.dtype}")
+        return x
+
+
+def raw_eval_images(rel_paths):
+    dl = torch.utils.data.DataLoader(RawEvalImages(image_root(), rel_paths), batch_size=EVAL_BATCH_SIZE,
+                                     num_workers=NUM_WORKERS)
+    return np.concatenate([x.numpy() for x in dl])
+
+
+def processor_sha256():
+    return hashlib.sha256(json.dumps(processor().to_dict(), sort_keys=True, default=str).encode()).hexdigest()
+
+
+def eval_images(dataset, domain, split, cache_dir=EVAL_CACHE_DIR):
+    """(ids, labels, uint8 crops (n, 3, 224, 224)) of one domain's split, cached on disk."""
+    if split == "test":
+        check_test_allowed(dataset, domain)
+    ids, y = split_rows(dataset, domain, split)
+    meta = {"model": MODEL_ID, "revision": REVISION, "processor_sha256": processor_sha256(),
+            "index_sha256": file_sha256(index_path(dataset)),
+            "ids_sha256": hashlib.sha256(np.asarray(ids, np.int64).tobytes()).hexdigest()}
+    path = Path(cache_dir) / f"{dataset}_{domain}_{split}.npy"
+    meta_path = path.with_suffix(".json")
+    if path.exists():
+        if json.loads(meta_path.read_text(encoding="utf-8")) != meta:
+            raise ValueError(f"{path} was built from different images or preprocessing; delete it to rebuild")
+        return ids, y, np.load(path, mmap_mode="r")
+    rel = read_index(dataset)
+    images = raw_eval_images([rel[i] for i in ids])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(path, images)
+    meta_path.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+    return ids, y, np.load(path, mmap_mode="r")
+
+
+def normalize_pixels(x_uint8):
+    """The processor's own fused rescale-and-normalize, on whatever device x is on."""
+    p = processor()
+    return p.rescale_and_normalize(x_uint8, True, p.rescale_factor, True, p.image_mean, p.image_std)
+
+
+@torch.no_grad()
+def image_features(model, images_uint8, batch_size=EVAL_BATCH_SIZE):
+    """fp32, L2-normalized features of uint8 crops, with the evaluation preprocessing."""
+    device = next(model.parameters()).device
+    out = []
+    for i in range(0, len(images_uint8), batch_size):
+        x = torch.from_numpy(np.ascontiguousarray(images_uint8[i:i + batch_size])).to(device)
+        f = model.features(normalize_pixels(x)).float()
+        out.append((f / f.norm(dim=-1, keepdim=True)).cpu().numpy())
+    return np.concatenate(out)
+
+
+def predict(model, images_uint8):
+    X = image_features(model, images_uint8)
+    W = F.normalize(model.head.W.detach().float(), dim=-1).cpu().numpy()
+    return (X @ W.T).argmax(1)
+
+
+# ---------------------------------------------------------------- training images
+def train_transform():
+    p = processor()
+    return T.Compose([
+        T.RandomResizedCrop(p.crop_size["height"], scale=CROP_SCALE, interpolation=T.InterpolationMode.BICUBIC),
+        T.RandomHorizontalFlip(),
+        T.ToTensor(),
+        T.Normalize(p.image_mean, p.image_std),
+    ])
+
+
+class AugmentedImages(torch.utils.data.Dataset):
+    """Every row of one index file. An item is (row, label, sample_seed); the augmentation is
+    seeded per item, so a batch does not depend on which worker loads it."""
+
+    def __init__(self, root, rel_paths):
+        self.root, self.rel_paths, self.transform = Path(root), rel_paths, train_transform()
+
+    def __len__(self):
+        return len(self.rel_paths)
+
+    def __getitem__(self, item):
+        row, label, sample_seed = item
+        torch.manual_seed(sample_seed)
+        with Image.open(self.root / self.rel_paths[row]) as im:
+            return self.transform(im.convert("RGB")), label
+
+
+class ItemSampler(torch.utils.data.Sampler):
+    """Yields whatever list of items is set before each pass; lets one persistent DataLoader serve many runs."""
+
+    def __init__(self):
+        self.items = []
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+
+class ImageStream:
+    """One persistent-worker DataLoader per index file."""
+
+    def __init__(self, dataset, batch_size=BATCH_SIZE):
+        self.sampler = ItemSampler()
+        self.loader = torch.utils.data.DataLoader(
+            AugmentedImages(image_root(), read_index(dataset)), batch_size=batch_size, sampler=self.sampler,
+            num_workers=NUM_WORKERS, pin_memory=torch.cuda.is_available(), persistent_workers=True)
+
+    def batches(self, items):
+        self.sampler.items = list(items)
+        return iter(self.loader)
+
+
+@functools.cache
+def image_stream(dataset):
+    return ImageStream(dataset)
 
 
 def batch_order(n, steps, batch_size, seed):
@@ -183,20 +318,23 @@ def batch_order(n, steps, batch_size, seed):
     return order[:need]
 
 
-def train(model, rel_paths, labels, steps, lr, seed, batch_size=BATCH_SIZE, checkpoints=(), callback=None):
+def train_items(rows, labels, steps, seed, batch_size=BATCH_SIZE):
+    """(row, label, sample_seed) for every sample of a run; sample seeds are unique per (seed, position)."""
+    order = batch_order(len(rows), steps, batch_size, seed)
+    return [(int(rows[j]), int(labels[j]), seed * 2**32 + k) for k, j in enumerate(order)]
+
+
+def train(model, dataset, rows, labels, steps, lr, seed, cosine=False, checkpoints=(), callback=None):
     """Fixed-step AdamW (no weight decay, one lr for both groups) on the fresh LoRA, W and log_s.
-    bf16 autocast for the encoder forward; the head and all trainable parameters stay fp32.
+    rows are ids of `dataset`'s index. bf16 autocast for the encoder forward; the head and all
+    trainable parameters stay fp32. With cosine=True the lr decays to 0 over `steps`.
     callback(step) runs after each step listed in checkpoints."""
     device = next(model.parameters()).device
     groups = [{"params": lora_parameters(model.clip)}, {"params": list(model.head.parameters())}]
     opt = torch.optim.AdamW(groups, lr=lr, weight_decay=0.0)
-    ds = LabeledImages(image_root(), rel_paths, labels, train_transform(load_processor()))
-    dl = torch.utils.data.DataLoader(
-        ds, batch_size=batch_size, sampler=batch_order(len(ds), steps, batch_size, seed),
-        num_workers=NUM_WORKERS, pin_memory=device.type == "cuda",
-        generator=torch.Generator().manual_seed(seed))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps) if cosine else None
     checkpoints = set(checkpoints)
-    for step, (x, y) in enumerate(dl, 1):
+    for step, (x, y) in enumerate(image_stream(dataset).batches(train_items(rows, labels, steps, seed)), 1):
         x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             f = model.features(x)
@@ -204,26 +342,8 @@ def train(model, rel_paths, labels, steps, lr, seed, batch_size=BATCH_SIZE, chec
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
+        if sched is not None:
+            sched.step()
         if step in checkpoints and callback is not None:
             callback(step)
     return model
-
-
-@torch.no_grad()
-def image_features(model, rel_paths, batch_size=EVAL_BATCH_SIZE):
-    """fp32, L2-normalized features with the evaluation preprocessing."""
-    device = next(model.parameters()).device
-    dl = torch.utils.data.DataLoader(ImageDataset(image_root(), rel_paths, load_processor()),
-                                     batch_size=batch_size, num_workers=NUM_WORKERS,
-                                     pin_memory=device.type == "cuda")
-    out = []
-    for x in dl:
-        f = model.features(x.to(device, non_blocking=True)).float()
-        out.append((f / f.norm(dim=-1, keepdim=True)).cpu().numpy())
-    return np.concatenate(out)
-
-
-def predict(model, rel_paths):
-    X = image_features(model, rel_paths)
-    W = F.normalize(model.head.W.detach().float(), dim=-1).cpu().numpy()
-    return (X @ W.T).argmax(1)

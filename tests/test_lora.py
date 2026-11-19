@@ -166,3 +166,58 @@ def test_batch_order_full_batches_of_shuffled_passes(n, steps, bs):
             assert sorted(order[start:start + n]) == list(range(n))
     assert order == L.batch_order(n, steps, bs, seed=0)
     assert order != L.batch_order(n, steps, bs, seed=1)
+
+
+# ---------------------------------------------------------------- data plumbing
+def test_train_items_unique_seeds_and_rows():
+    rows, labels = [10, 20, 30], [0, 1, 2]
+    items = L.train_items(rows, labels, steps=5, seed=7, batch_size=2)
+    assert len(items) == 10
+    assert {(r, y) for r, y, _ in items} <= set(zip(rows, labels))
+    assert len({s for _, _, s in items}) == 10
+    assert items == L.train_items(rows, labels, steps=5, seed=7, batch_size=2)
+    assert items[:4] == L.train_items(rows, labels, steps=2, seed=7, batch_size=2)  # shorter run is a prefix
+
+
+def test_item_sampler_is_swappable():
+    s = L.ItemSampler()
+    s.items = [1, 2]
+    assert list(s) == [1, 2] and len(s) == 2
+    s.items = [(3, 0, 9)]
+    assert list(s) == [(3, 0, 9)]
+
+
+def test_augmentation_is_seeded_per_item(tmp_path, monkeypatch):
+    from PIL import Image
+    img = (np.random.default_rng(0).random((256, 300, 3)) * 255).astype(np.uint8)
+    Image.fromarray(img).save(tmp_path / "a.png")
+    ds = L.AugmentedImages(tmp_path, ["a.png"])
+    a, ya = ds[(0, 4, 123)]
+    b, _ = ds[(0, 4, 123)]
+    c, _ = ds[(0, 4, 124)]
+    assert ya == 4 and a.shape == (3, 224, 224)
+    assert torch.equal(a, b) and not torch.equal(a, c)
+
+
+def test_eval_images_refuses_confirmation_test_sets(tmp_path):
+    for dom in ("Art", "RealWorld"):
+        with pytest.raises(ValueError, match="confirmation target"):
+            L.eval_images("officehome", dom, "test", cache_dir=tmp_path)
+
+
+def test_eval_images_cache_and_staleness(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_raw(rel_paths):
+        calls.append(len(rel_paths))
+        return np.zeros((len(rel_paths), 3, 4, 4), np.uint8)
+
+    monkeypatch.setattr(L, "raw_eval_images", fake_raw)
+    monkeypatch.setattr(L, "processor_sha256", lambda: "p" * 64)
+    ids, y, imgs = L.eval_images("officehome", "Art", "val", cache_dir=tmp_path)
+    assert imgs.shape == (len(ids), 3, 4, 4) and len(y) == len(ids) == 195
+    L.eval_images("officehome", "Art", "val", cache_dir=tmp_path)
+    assert calls == [195]
+    monkeypatch.setattr(L, "processor_sha256", lambda: "q" * 64)
+    with pytest.raises(ValueError, match="delete it to rebuild"):
+        L.eval_images("officehome", "Art", "val", cache_dir=tmp_path)
