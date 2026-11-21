@@ -37,7 +37,8 @@ lr = 0.0001
 steps = 200
 
 # Second fixed schedule for the robustness pairs only; same lr and steps for every K.
-# Chosen before any evaluation run, one lr notch above the dev choice.
+# Chosen before any evaluation run: lr 3e-4 at every K, one notch above the dev lr
+# at K = 1, 5, 10 and two notches above at K = 3 (dev lr 3e-5).
 [robustness]
 lr = 0.0003
 steps = 400
