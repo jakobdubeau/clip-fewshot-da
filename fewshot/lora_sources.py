@@ -6,8 +6,10 @@ epoch the model is scored on the domain's own val split (balanced accuracy); epo
 untrained model, ties go to the earlier epoch. No other rows are read.
 Epoch rule: train every head at 10 epochs; if any picks its last epoch, retrain all at 20, once.
 
-Run as: python -m fewshot.lora_sources train
+Run as: python -m fewshot.lora_sources train   (train missing heads, apply the epoch rule)
+        python -m fewshot.lora_sources table   (write results/lora_heads.csv from the cached heads)
 """
+import csv
 import hashlib
 import json
 import math
@@ -34,6 +36,11 @@ LORA_HEADS = [
     ("domainnet126", "real"), ("officehome", "Product"), ("officehome", "Art"), ("officehome", "Clipart"),
     ("domainnet126x", "infograph"), ("domainnet126", "painting"), ("domainnet126x", "quickdraw"),
 ]
+ROLES = {("domainnet126", "real"): "source", ("officehome", "Product"): "source",
+         ("officehome", "Art"): "source (dev)", ("officehome", "Clipart"): "source (confirmation) + reference",
+         ("domainnet126x", "infograph"): "reference", ("domainnet126", "painting"): "reference",
+         ("domainnet126x", "quickdraw"): "reference"}
+TABLE_CSV = Path("results/lora_heads.csv")
 
 
 def settings(epochs):
@@ -133,7 +140,52 @@ def print_pass(epochs, trained, at_last):
         print(f"heads at the last epoch: {at_last}")
 
 
+def table_rows(schedule=EPOCH_SCHEDULE, heads=LORA_HEADS, cache_dir=CACHE_DIR):
+    """One row per head per pass of the epoch rule. Reads cached heads only; never trains."""
+    rows = []
+    for epochs in schedule:
+        for dataset, domain in heads:
+            path, _ = cache_paths(head_dataset(dataset, domain), domain, epochs, cache_dir)
+            if not path.exists():
+                continue
+            h = load_or_train(dataset, domain, epochs, cache_dir)
+            c = h["val_curve"]
+            rows.append({"dataset": h["dataset"], "domain": domain, "role": ROLES[(dataset, domain)],
+                         "epochs": epochs, "n_fit": h["n_fit"],
+                         "n_val": h["n_val"], "chosen_epoch": h["epoch"], "val_bacc_epoch0": c[0],
+                         "val_bacc_chosen": c[h["epoch"]], "s": math.exp(h["state"]["log_s"]),
+                         "minutes": h["seconds"] / 60, "curve": c})
+    final = schedule[-1] if any(r["epochs"] == schedule[-1] for r in rows) else schedule[0]
+    for r in rows:
+        r["final"] = r["epochs"] == final
+    return rows
+
+
+def write_table(rows, path=TABLE_CSV, max_epochs=EPOCH_SCHEDULE[-1]):
+    """Balanced accuracies in %, rounded to 2 decimals; val_e<i> is the curve (blank past the run's length)."""
+    fields = ["dataset", "domain", "role", "epochs", "final", "n_fit", "n_val", "chosen_epoch",
+              "val_bacc_epoch0", "val_bacc_chosen", "s", "minutes"] + [f"val_e{i}" for i in range(max_epochs + 1)]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in rows:
+            out = {k: r[k] for k in fields[:8]}
+            out.update(val_bacc_epoch0=f"{100 * r['val_bacc_epoch0']:.2f}",
+                       val_bacc_chosen=f"{100 * r['val_bacc_chosen']:.2f}",
+                       s=f"{r['s']:.2f}", minutes=f"{r['minutes']:.1f}")
+            c = r["curve"]
+            out.update({f"val_e{i}": f"{100 * c[i]:.2f}" if i < len(c) else "" for i in range(max_epochs + 1)})
+            w.writerow(out)
+    return path
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["train"]:
-        sys.exit("usage: python -m fewshot.lora_sources train")
-    train_all(on_pass=print_pass)
+    cmd = sys.argv[1:]
+    if cmd == ["train"]:
+        train_all(on_pass=print_pass)
+    elif cmd == ["table"]:
+        print(f"wrote {write_table(table_rows())}")
+    else:
+        sys.exit("usage: python -m fewshot.lora_sources train|table")

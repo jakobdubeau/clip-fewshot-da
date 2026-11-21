@@ -324,17 +324,36 @@ def train_items(rows, labels, steps, seed, batch_size=BATCH_SIZE):
     return [(int(rows[j]), int(labels[j]), seed * 2**32 + k) for k, j in enumerate(order)]
 
 
-def train(model, dataset, rows, labels, steps, lr, seed, cosine=False, checkpoints=(), callback=None):
+JOINT_SOURCE_SEED_OFFSET = 1_000_000
+
+
+def joint_items(rows, labels, source_rows, source_labels, steps, seed, batch_size=BATCH_SIZE):
+    """Alternating batches: target batch t, then source batch t. The source order and sample
+    seeds come from seed + JOINT_SOURCE_SEED_OFFSET, so they never collide with the target's."""
+    tgt = train_items(rows, labels, steps, seed, batch_size)
+    src = train_items(source_rows, source_labels, steps, seed + JOINT_SOURCE_SEED_OFFSET, batch_size)
+    return [x for t in range(steps) for part in (tgt, src) for x in part[t * batch_size:(t + 1) * batch_size]]
+
+
+def train(model, dataset, rows, labels, steps, lr, seed, cosine=False, checkpoints=(), callback=None,
+          source=None):
     """Fixed-step AdamW (no weight decay, one lr for both groups) on the fresh LoRA, W and log_s.
     rows are ids of `dataset`'s index. bf16 autocast for the encoder forward; the head and all
     trainable parameters stay fp32. With cosine=True the lr decays to 0 over `steps`.
-    callback(step) runs after each step listed in checkpoints."""
+    callback(step) runs after each step listed in checkpoints.
+    source=(rows, labels) of the same index: joint training, every step is BATCH_SIZE target
+    images + BATCH_SIZE source images under one loss (mean over all 2 * BATCH_SIZE)."""
     device = next(model.parameters()).device
     groups = [{"params": lora_parameters(model.clip)}, {"params": list(model.head.parameters())}]
     opt = torch.optim.AdamW(groups, lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps) if cosine else None
     checkpoints = set(checkpoints)
-    for step, (x, y) in enumerate(image_stream(dataset).batches(train_items(rows, labels, steps, seed)), 1):
+    if source is None:
+        batches = image_stream(dataset).batches(train_items(rows, labels, steps, seed))
+    else:
+        it = image_stream(dataset).batches(joint_items(rows, labels, *source, steps, seed))
+        batches = ((torch.cat([xt, xs]), torch.cat([yt, ys])) for (xt, yt), (xs, ys) in zip(it, it))
+    for step, (x, y) in enumerate(batches, 1):
         x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             f = model.features(x)
