@@ -81,6 +81,8 @@ def build_method(ctx, method, seed):
         return L.build(ctx["S"], seed, adapter=ctx["adapter"], src_alpha=1.0)
     if kind == "joint":
         return L.build(ctx["T_target"], seed)
+    if kind == "random":
+        return L.build(ctx["W_random"], seed)
     raise ValueError(f"unknown method {method}")
 
 
@@ -123,16 +125,21 @@ def read_rows(path=GRID_CSV):
                 for r in csv.DictReader(f)]
 
 
-def append_rows(rows, path=GRID_CSV):
+def append_rows(rows, path=GRID_CSV, fields=CSV_FIELDS):
     path = Path(path)
     new = not path.exists()
+    if not new:
+        with open(path, newline="", encoding="utf-8") as f:
+            header = next(csv.reader(f))
+        if header != list(fields):
+            raise ValueError(f"{path} has columns {header}, expected {list(fields)}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w = csv.DictWriter(f, fieldnames=fields)
         if new:
             w.writeheader()
         for r in rows:
-            w.writerow({k: ("" if r[k] is None else r[k]) for k in CSV_FIELDS})
+            w.writerow({k: ("" if r[k] is None else r[k]) for k in fields})
 
 
 def run_points(ctx, Ks, lrs, steps, path=GRID_CSV):
