@@ -66,3 +66,49 @@ def test_csv_round_trip_and_resume_keys(tmp_path):
     D.append_rows([dict(row, method="joint", src_alpha=None)], p)
     back = D.read_rows(p)
     assert [D.run_key(r) for r in back] == [("src_alpha", 0.25, 3, 2, 1e-4, 50), ("joint", None, 3, 2, 1e-4, 50)]
+
+
+def full_rows(fn, K=1, methods=D.METHODS, lrs=D.GRID_LRS, steps=D.GRID_STEPS):
+    """fn(method, lr, steps) -> balanced acc, the same for every seed."""
+    return [dict(method=m[0], src_alpha=m[1], K=K, seed=s, lr=lr, steps=st, balanced_acc=fn(m, lr, st))
+            for m in methods for s in D.SHOT_SEEDS for lr in lrs for st in steps]
+
+
+def test_choose_applies_the_edge_rule_once(monkeypatch):
+    monkeypatch.setattr(D, "KS", (1,))
+    gain = {50: 0.0, 100: 0.01, 200: 0.02, 400: 0.03, 800: 0.025}
+    rows = full_rows(lambda m, lr, st: 0.5 + gain[st] + 0.001 * (lr == 1e-4), steps=(50, 100, 200, 400, 800))
+    lrs, steps, best, score, edges = D.choose(rows)[1]
+    assert steps == (50, 100, 200, 400, 800) and best == (1e-4, 400) and score == pytest.approx(0.531)
+    assert [(d, e) for d, _, e in edges] == [("steps up", True)]
+
+
+def test_choose_without_edge_keeps_the_grid(monkeypatch):
+    monkeypatch.setattr(D, "KS", (1,))
+    rows = full_rows(lambda m, lr, st: 1.0 if (lr, st) == (1e-4, 100) else 0.5)
+    assert D.choose(rows)[1] == (D.GRID_LRS, D.GRID_STEPS, (1e-4, 100), 1.0, [])
+
+
+def test_select_src_alpha_uses_chosen_points_and_ties_to_smaller():
+    acc = {0.0: 0.90, 0.25: 0.92, 0.5: 0.92, 0.75: 0.91, 1.0: 0.80}
+    rows = full_rows(lambda m, lr, st: acc.get(m[1], 0.0) if (lr, st) == (1e-4, 100) else 0.99)
+    alpha, means = D.select_src_alpha(rows, {1: (1e-4, 100)})
+    assert alpha == 0.25 and means[0.5] == pytest.approx(0.92) and means[1.0] == pytest.approx(0.80)
+
+
+def test_write_config_parses(tmp_path):
+    import tomllib
+    choices = {1: (D.GRID_LRS, D.GRID_STEPS, (1e-4, 100), 0.92, []),
+               3: (D.GRID_LRS, D.GRID_STEPS + (800,), (3e-5, 400), 0.93,
+                   [("steps up", 0.0036, True), ("lr down", 0.0004, False)])}
+    path = D.write_config(choices, 0.5, {a: 0.9 for a in D.SRC_ALPHAS}, tmp_path / "c.toml")
+    text = path.read_text(encoding="utf-8")
+    cfg = tomllib.loads(text)
+    assert text.startswith("# Chosen on the dev pair") and "Do not change after evaluation runs start." in text
+    assert "(steps up); last step into it gained +0.36 points -> extended once" in text
+    assert cfg["K"]["1"] == {"lr": 1e-4, "steps": 100} and cfg["K"]["3"] == {"lr": 3e-5, "steps": 400}
+    assert cfg["selection"]["selected_src_alpha"] == 0.5
+    assert cfg["robustness"] == {"lr": 3e-4, "steps": 400,
+                                 "pairs": ["domainnet126x real->quickdraw", "officehome Product->Clipart"]}
+    assert cfg["seeds"] == {"grid": [1, 2, 3, 4, 5], "robustness": [1, 2, 3], "confirmation": [1, 2, 3]}
+    assert cfg["confirmation"] == {"runs_lora": True}

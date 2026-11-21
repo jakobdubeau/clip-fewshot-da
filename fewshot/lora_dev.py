@@ -14,7 +14,11 @@ over seeds. Ties go to fewer steps, then smaller lr.
 Edge rule: if the chosen point is on an edge of the grid and the last step into that edge gained
 0.1 points or more, the grid is extended once in that direction and the choice is made again.
 
-Run as: python -m fewshot.lora_dev   (resumable: finished runs in the CSV are skipped)
+Selected src_alpha: the frozen rule. Per src_alpha, balanced acc at each K's chosen point, mean
+over seeds, then over K; highest wins, exact ties to the smaller value.
+
+Run as: python -m fewshot.lora_dev grid           (resumable: finished runs in the CSV are skipped)
+        python -m fewshot.lora_dev write-config   (from the saved CSV; trains nothing)
 """
 import csv
 import sys
@@ -26,7 +30,7 @@ import numpy as np
 import torch
 
 from fewshot import lora as L
-from fewshot.adapt import neighbours, select, shot_data
+from fewshot.adapt import best_alpha, neighbours, select, shot_data
 from fewshot.evaluate import accuracy, balanced_accuracy, split_rows
 from fewshot.features import read_index
 from fewshot.heads import DEV_PAIRS
@@ -44,6 +48,10 @@ SRC_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 METHODS = [("src_alpha", a) for a in SRC_ALPHAS] + [("sequential", None), ("joint", None)]
 SCORED = [m for m in METHODS if m[0] != "joint"]
 GRID_CSV = Path("results/lora_dev_grid.csv")
+CONFIG_PATH = Path("configs/lora_procedure.toml")
+ROBUSTNESS = {"lr": 3e-4, "steps": 400,
+              "pairs": ["domainnet126x real->quickdraw", "officehome Product->Clipart"]}
+SEEDS = {"grid": [1, 2, 3, 4, 5], "robustness": [1, 2, 3], "confirmation": [1, 2, 3]}
 CSV_FIELDS = ["pair", "method", "src_alpha", "K", "seed", "lr", "steps", "n_labels", "balanced_acc", "acc"]
 
 
@@ -238,6 +246,69 @@ def print_grid(rows, K, lrs, steps, title):
     return best, ext
 
 
+def choose(rows):
+    """K -> (final grid lrs, final grid steps, chosen point, its score, first-grid edge decisions),
+    applying the edge rule once exactly as main() does. Needs the extension rows when it fires."""
+    out = {}
+    for K in KS:
+        lrs, steps = GRID_LRS, GRID_STEPS
+        scores = grid_scores(rows, K, lrs, steps)
+        edges = edge_extensions(scores, select(scores), lrs, steps)
+        lrs, steps = extended_grid(lrs, steps, edges)
+        scores = grid_scores(rows, K, lrs, steps)
+        best = select(scores)
+        out[K] = (lrs, steps, best, scores[best], edges)
+    return out
+
+
+def select_src_alpha(rows, chosen):
+    """chosen: K -> (lr, steps). Returns (selected src_alpha, {src_alpha: mean})."""
+    means = {a: float(np.mean([method_scores(rows, K, [("src_alpha", a)])[chosen[K]] for K in sorted(chosen)]))
+             for a in SRC_ALPHAS}
+    return best_alpha(means), means
+
+
+def write_config(choices, alpha, alpha_means, path=CONFIG_PATH):
+    """choices: the output of choose(); alpha, alpha_means: the output of select_src_alpha."""
+    lines = ["# Chosen on the dev pair (officehome Art -> Product) only.",
+             "# Do not change after evaluation runs start.",
+             "#",
+             "# LoRA rank 8 (scale 1.0) on vision q_proj/v_proj, fresh and seeded per run, on top of",
+             "# src_alpha * the source adapter (20-epoch heads, results/lora_heads.csv). Head W_init =",
+             "# the target text head at every src_alpha; sequential keeps the source LoRA head.",
+             "# s reset to CLIP's scale. Training seed = shot seed. No target val, no early stopping.",
+             'optimizer = "AdamW"', "weight_decay = 0.0", "batch_size = 64", 'lr_schedule = "constant"',
+             'augmentation = "RandomResizedCrop(224, scale=(0.5, 1), bicubic) + horizontal flip"',
+             'precision = "bf16 autocast forward, fp32 params; fp32 eval"', "source_epochs = 20", ""]
+    for K, (lrs, steps, (lr, s), score, edges) in sorted(choices.items()):
+        lines += [f"[K.{K}]",
+                  f"# dev score (mean balanced acc over 5 src_alpha and sequential, seeds 1-3): {100 * score:.2f}"]
+        for direction, gain, extend in edges:
+            lines.append(f"# First grid: chosen point on the edge ({direction}); last step into it gained "
+                         f"{100 * gain:+.2f} points -> {'extended once' if extend else 'accepted'}.")
+        if (lrs, steps) != (GRID_LRS, GRID_STEPS):
+            lines.append(f"# Final grid after the one extension: lr {[f'{x:g}' for x in lrs]}, steps {list(steps)}.")
+        lines += [f"lr = {lr!r}", f"steps = {s}", ""]
+    lines += ["# Second fixed schedule for the robustness pairs only; same lr and steps for every K.",
+              "# Chosen before any evaluation run, one lr notch above the dev choice.",
+              "[robustness]",
+              f"lr = {ROBUSTNESS['lr']!r}", f"steps = {ROBUSTNESS['steps']}",
+              "pairs = [" + ", ".join(f'"{p}"' for p in ROBUSTNESS["pairs"]) + "]", ""]
+    lines += ["# Chosen on the dev pair only, before any evaluation run. Rule: for each src_alpha, balanced acc",
+              "# at each K's chosen (lr, steps), mean over seeds 1-3, then over K = 1, 3, 5, 10; highest mean",
+              "# wins, exact ties to the smaller value.",
+              "# Means (balanced acc, %): "
+              + ", ".join(f"src_alpha={a:g}: {100 * m:.4f}" for a, m in sorted(alpha_means.items())),
+              "[selection]",
+              f"selected_src_alpha = {float(alpha)!r}", ""]
+    lines += ["[seeds]"] + [f"{k} = {v}" for k, v in SEEDS.items()] + [""]
+    lines += ["[confirmation]", "runs_lora = true", ""]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def main(path=GRID_CSV):
     ctx = setup()
     zero_shot_row(ctx, path)
@@ -256,6 +327,14 @@ def main(path=GRID_CSV):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:]:
-        sys.exit("usage: python -m fewshot.lora_dev")
-    main()
+    cmd = sys.argv[1:]
+    if cmd == ["grid"]:
+        main()
+    elif cmd == ["write-config"]:
+        rows = read_rows()
+        choices = choose(rows)
+        alpha, means = select_src_alpha(rows, {K: c[2] for K, c in choices.items()})
+        print(f"wrote {write_config(choices, alpha, means)}: selected_src_alpha={alpha:g}, "
+              + ", ".join(f"K={K} lr={c[2][0]:g} steps={c[2][1]}" for K, c in choices.items()))
+    else:
+        sys.exit("usage: python -m fewshot.lora_dev grid|write-config")

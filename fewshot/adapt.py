@@ -176,7 +176,12 @@ def select_alpha(rows, chosen):
     """
     means = {a: float(np.mean([method_scores(rows, K, [("blend", a)])[chosen[K]] for K in sorted(chosen)]))
              for a in ALPHAS}
-    return max(means, key=lambda a: (means[a], -a)), means
+    return best_alpha(means), means
+
+
+def best_alpha(means):
+    """Highest mean wins; exact ties go to the smaller alpha."""
+    return max(means, key=lambda a: (means[a], -a))
 
 
 def print_summary(rows):
