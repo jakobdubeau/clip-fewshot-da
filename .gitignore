@@ -15,6 +15,7 @@ cache/
 runs/feats/
 *.npy
 !results/lora_preds/**/*.npy
+!results/confirmation_preds/**/*.npy
 *.npz
 *.h5
 *.hdf5

@@ -242,6 +242,32 @@ def run_lora_set(name, pairs, schedule, seeds, results_csv, preds_dir, frozen_sc
     return out
 
 
+def saved_correct(preds_dir, pair, method, K, seeds, y):
+    """(n_seeds, n_test) 0/1 from saved predictions, rows in seed order."""
+    return np.stack([np.load(RL.preds_path(preds_dir, (pair, method, K, s, None, None))) == y for s in seeds])
+
+
+def compare_saved(name, pairs, Ks, seeds, comps, preds_dirs, labels):
+    """Comparisons read entirely from saved predictions. comps: (name, a, b) with a, b = (model, method);
+    preds_dirs: {model: folder of its .npy files}; labels: {pair: test labels}, supplied by the caller.
+    Same bootstrap as above: one resample per target test set."""
+    out, boot_cache = [], {}
+    methods = list(dict.fromkeys(m for _, a, b in comps for m in (a, b)))
+    for pair in pairs:
+        y = labels[pair]
+        dataset, _, target = pair
+        if (dataset, target) not in boot_cache:
+            boot_cache[(dataset, target)] = (class_weights(y), bootstrap_counts(y))
+        weights, counts = boot_cache[(dataset, target)]
+        for K in Ks:
+            correct = {m: saved_correct(preds_dirs[m[0]], pair, m[1], K, seeds, y) for m in methods}
+            for comp, a, b in comps:
+                s = summarize_comparison(*compare(correct[a], correct[b], weights, counts))
+                out.append(dict(set=name, pair=RL.pair_name(pair), K=K, comparison=comp,
+                                method_a=lora_method_label(a), method_b=lora_method_label(b), n_test=len(y), **s))
+    return out
+
+
 # ---------------------------------------------------------------- output
 def write_csv(rows, path, fields):
     path.parent.mkdir(parents=True, exist_ok=True)

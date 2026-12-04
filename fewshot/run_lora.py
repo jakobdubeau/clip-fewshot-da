@@ -116,12 +116,12 @@ def job_cost(job, n_test):
 
 
 # ---------------------------------------------------------------- one pair, one run
-def pair_context(pair):
+def pair_context(pair, *, allow_confirmation=False):
     """Everything the runs of one pair share."""
     dataset, source, target = pair
     src = load_or_train(dataset, source, EPOCH_SCHEDULE[-1])
     T_target = build_text_head(dataset, target)
-    _, y_test, test_images = L.eval_images(dataset, target, "test")
+    _, y_test, test_images = L.eval_images(dataset, target, "test", allow_confirmation=allow_confirmation)
     return dict(dataset=dataset, source=source, target=target, pair=pair_name(pair),
                 adapter=src["state"]["adapter"], S=src["state"]["W"].numpy(), T_target=T_target,
                 W_random=CosineHead.random(len(T_target), RANDOM_SEED).W.detach().numpy(),

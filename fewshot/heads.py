@@ -214,8 +214,8 @@ def blend_update(T_target, T_source, S, alpha):
     return normalize_rows(T_target) + alpha * (normalize_rows(S) - normalize_rows(T_source))
 
 
-def guarded_test_rows(dataset, domain):
-    check_test_allowed(dataset, domain)
+def guarded_test_rows(dataset, domain, *, allow_confirmation=False):
+    check_test_allowed(dataset, domain, allow_confirmation=allow_confirmation)
     return split_rows(dataset, domain, "test")
 
 

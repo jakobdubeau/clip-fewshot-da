@@ -143,6 +143,18 @@ def test_missing_row_or_extra_file_is_caught(tmp_path, monkeypatch):
         check(rows, preds_dir)
 
 
+def test_compare_saved_equals_compare_on_arrays(tmp_path, monkeypatch):
+    y, preds_dir, _ = saved_grid(tmp_path, monkeypatch, seeds=(1, 2, 3))
+    a, b = ("lora", ("src_alpha", 0.0)), ("lora", ("joint", None))
+    rows = C.compare_saved("s", [PAIR], [1, 3], [1, 2, 3], [("a - b", a, b)], {"lora": preds_dir}, {PAIR: y})
+    assert [(r["K"], r["method_a"], r["method_b"]) for r in rows] == [(1, "lora src_alpha=0", "lora joint"),
+                                                                     (3, "lora src_alpha=0", "lora joint")]
+    ca = C.saved_correct(preds_dir, PAIR, a[1], 3, [1, 2, 3], y)
+    cb = C.saved_correct(preds_dir, PAIR, b[1], 3, [1, 2, 3], y)
+    expect = C.summarize_comparison(*C.compare(ca, cb, C.class_weights(y), C.bootstrap_counts(y)))
+    assert {k: rows[1][k] for k in expect} == expect
+
+
 def test_lora_correct_reads_seeds_in_order(tmp_path, monkeypatch):
     y, preds_dir, _ = saved_grid(tmp_path, monkeypatch, seeds=(1, 2, 3))
     m = ("src_alpha", 0.5)

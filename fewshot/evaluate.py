@@ -15,12 +15,15 @@ TARGETS = [
     ("domainnet126x", "quickdraw"), ("domainnet126x", "infograph"),
     ("officehome", "Clipart"), ("officehome", "Product"),
 ]
-# Confirmation targets: no test accuracy is computed on them anywhere.
+# Confirmation targets: no test accuracy is computed on them anywhere except in
+# fewshot/run_confirmation.py, which runs once.
 NO_TEST = {("officehome", "Art"), ("officehome", "RealWorld")}
 
 
-def check_test_allowed(dataset, domain):
-    if (dataset, domain) in NO_TEST:
+def check_test_allowed(dataset, domain, *, allow_confirmation=False):
+    """Refuses the test split of a confirmation target. Only fewshot/run_confirmation.py sets the
+    flag; every other caller keeps the default (tests/test_run_confirmation.py checks this)."""
+    if (dataset, domain) in NO_TEST and allow_confirmation is not True:
         raise ValueError(f"{dataset}/{domain} is a confirmation target; no test accuracy on it")
 
 

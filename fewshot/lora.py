@@ -202,10 +202,10 @@ def processor_sha256():
     return hashlib.sha256(json.dumps(processor().to_dict(), sort_keys=True, default=str).encode()).hexdigest()
 
 
-def eval_images(dataset, domain, split, cache_dir=EVAL_CACHE_DIR):
+def eval_images(dataset, domain, split, cache_dir=EVAL_CACHE_DIR, *, allow_confirmation=False):
     """(ids, labels, uint8 crops (n, 3, 224, 224)) of one domain's split, cached on disk."""
     if split == "test":
-        check_test_allowed(dataset, domain)
+        check_test_allowed(dataset, domain, allow_confirmation=allow_confirmation)
     ids, y = split_rows(dataset, domain, split)
     meta = {"model": MODEL_ID, "revision": REVISION, "processor_sha256": processor_sha256(),
             "index_sha256": file_sha256(index_path(dataset)),
