@@ -1,33 +1,49 @@
-"""Paired comparisons of starting heads on the frozen-feature grid.
+"""Paired comparisons of methods on the frozen-feature grid and on the LoRA grid.
 
-For each pair and K, on the same shots (same seed), three differences of test balanced accuracy:
-  alpha=0 - alpha=1,   alpha=selected - alpha=0,   alpha=1 - S.
+Frozen: for each pair and K, on the same shots (same seed), three differences of test balanced
+accuracy:  alpha=0 - alpha=1,   alpha=selected - alpha=0,   alpha=1 - S.
+LoRA: for each pair and K, on the same shots, five differences:
+  src_alpha=selected - src_alpha=0,   src_alpha=0 - src_alpha=1,   src_alpha=0 - joint,
+  src_alpha=1 - sequential,   LoRA src_alpha=0 - frozen alpha=0.
+The LoRA - frozen difference pairs each LoRA set with the frozen set of the same name (evaluation
+with evaluation, robustness with robustness), on the LoRA set's seeds.
+
 Reported: mean difference over seeds, seeds where it is positive, the per-seed min and max,
 and a 95% bootstrap CI that resamples test images within each class, with the same resample for
 both methods and all seeds. The CI covers test-set sampling only, not the choice of shots; the
-seed spread is reported separately for that.
+seed spread is reported separately for that. The resample depends only on the target's test labels,
+so frozen and LoRA comparisons on the same target use the same resamples.
 
-Per-image predictions are recomputed with the committed procedure (adapt() is deterministic) and
-every recomputed balanced accuracy must equal the value saved in the results CSV exactly.
+Frozen per-image predictions are recomputed with the committed procedure (adapt() is deterministic)
+and every recomputed balanced accuracy must equal the value saved in the results CSV exactly.
+LoRA predictions are read from the saved .npy files, never retrained; every row's balanced accuracy
+and accuracy recomputed from its file must equal the saved values exactly.
 
-Run as: python -m analysis.comparisons
+Run as: python -m analysis.comparisons frozen   (-> results/frozen_comparisons.csv)
+        python -m analysis.comparisons lora     (-> results/lora_comparisons.csv)
 """
 import csv
+import sys
 from pathlib import Path
 
 import numpy as np
 
 from fewshot import adapt as A
+from fewshot import lora_dev as D
 from fewshot import run_frozen as R
-from fewshot.evaluate import balanced_accuracy
+from fewshot import run_lora as RL
+from fewshot.evaluate import accuracy, balanced_accuracy
 from fewshot.features import load_features
 from fewshot.heads import EVAL_PAIRS, guarded_test_rows, normalize_rows
 
 OUT_CSV = Path("results/frozen_comparisons.csv")
+LORA_OUT_CSV = Path("results/lora_comparisons.csv")
 N_BOOT = 2000
 BOOT_SEED = 0
 FIELDS = ["set", "pair", "K", "comparison", "method_a", "method_b", "n_seeds", "mean_diff", "n_positive",
           "seed_min", "seed_max", "ci_low", "ci_high", "n_boot", "n_test", "config_commit"]
+LORA_FIELDS = FIELDS + ["frozen_config_commit"]
+FROZEN_ALPHA0 = ("frozen", ("blend", 0.0))
 
 
 def comparisons(selected_alpha):
@@ -128,30 +144,153 @@ def run_set(name, pairs, schedule, results_csv, selected_alpha, commit):
     return out
 
 
+# ---------------------------------------------------------------- LoRA
+def lora_comparisons(selected_src_alpha):
+    """(name, method a, method b); a method is (model, (kind, value)); the difference is a - b."""
+    def lora(kind, value=None):
+        return ("lora", (kind, value))
+    return [(f"src_alpha={selected_src_alpha:g} - src_alpha=0", lora("src_alpha", selected_src_alpha),
+             lora("src_alpha", 0.0)),
+            ("src_alpha=0 - src_alpha=1", lora("src_alpha", 0.0), lora("src_alpha", 1.0)),
+            ("src_alpha=0 - joint", lora("src_alpha", 0.0), lora("joint")),
+            ("src_alpha=1 - sequential", lora("src_alpha", 1.0), lora("sequential")),
+            ("lora src_alpha=0 - frozen alpha=0", lora("src_alpha", 0.0), FROZEN_ALPHA0)]
+
+
+def lora_method_label(method):
+    model, m = method
+    return f"frozen {A.method_label(m)}" if model == "frozen" else f"lora {D.method_label(m)}"
+
+
+def target_test_labels(pair):
+    dataset, _, target = pair
+    return guarded_test_rows(dataset, target)[1]
+
+
+def row_job(r):
+    """The run_lora job a results row came from (enough of it for preds_path)."""
+    return (R.parse_pair(r["pair"]), (r["method"], r["src_alpha"]), r["K"], r["seed"], r["lr"], r["steps"])
+
+
+def check_saved_predictions(rows, pairs, schedule, seeds, preds_dir):
+    """The rows must be exactly the runs of the grid, and every row's balanced accuracy and accuracy,
+    recomputed from its saved predictions, must equal the saved values exactly."""
+    want = {RL.job_key(j) for j in RL.jobs(pairs, schedule, seeds)}
+    have = [RL.row_key(r) for r in rows]
+    if len(set(have)) != len(have) or set(have) != want:
+        raise RuntimeError(f"rows do not match the grid: {len(want - set(have))} missing, "
+                           f"{len(set(have) - want)} extra, {len(have) - len(set(have))} duplicated")
+    n_files = len(list(Path(preds_dir).glob("*.npy")))
+    if n_files != len(rows):
+        raise RuntimeError(f"{preds_dir} has {n_files} .npy files for {len(rows)} rows")
+    labels = {p: target_test_labels(p) for p in pairs}
+    for r in rows:
+        y = labels[R.parse_pair(r["pair"])]
+        pred = np.load(RL.preds_path(preds_dir, row_job(r)))
+        if len(pred) != len(y):
+            raise RuntimeError(f"{r['pair']} {r['method']} K={r['K']} seed {r['seed']}: "
+                               f"{len(pred)} predictions for {len(y)} test images")
+        b, a = balanced_accuracy(y, pred), accuracy(y, pred)
+        if (b, a) != (r["balanced_acc"], r["acc"]):
+            raise RuntimeError(f"{r['pair']} {r['method']} src_alpha={r['src_alpha']} K={r['K']} seed {r['seed']}: "
+                               f"from .npy {(b, a)!r}, saved {(r['balanced_acc'], r['acc'])!r}")
+    return len(rows)
+
+
+def lora_correct(pair, K, schedule, seeds, methods, preds_dir, y):
+    """{method: (n_seeds, n_test) 0/1}, rows in seed order, from the saved predictions."""
+    lr, steps = schedule[K]
+    return {("lora", m): np.stack([np.load(RL.preds_path(preds_dir, (pair, m, K, s, lr, steps))) == y
+                                   for s in seeds])
+            for m in methods}
+
+
+def run_lora_set(name, pairs, schedule, seeds, results_csv, preds_dir, frozen_schedule, frozen_csv,
+                 selected_src_alpha, commit, frozen_commit):
+    rows = D.read_rows(results_csv)
+    if {r["config_commit"] for r in rows} != {commit}:
+        raise RuntimeError(f"{results_csv} was not made with the config at {commit}")
+    n = check_saved_predictions(rows, pairs, schedule, seeds, preds_dir)
+    print(f"  {results_csv}: {n} rows; balanced acc and acc from every .npy equal the saved values", flush=True)
+    frozen_rows = A.read_rows(frozen_csv)
+    if {r["config_commit"] for r in frozen_rows} != {frozen_commit}:
+        raise RuntimeError(f"{frozen_csv} was not made with the config at {frozen_commit}")
+    frozen = {(pair, K): (y, correct) for pair, K, y, correct in
+              predictions(pairs, frozen_schedule, [FROZEN_ALPHA0[1]], saved_bacc(frozen_rows), seeds=seeds)}
+
+    comps = lora_comparisons(selected_src_alpha)
+    lora_methods = list(dict.fromkeys(m[1] for _, a, b in comps for m in (a, b) if m[0] == "lora"))
+    out, boot_cache = [], {}
+    for pair in pairs:
+        y = target_test_labels(pair)
+        dataset, _, target = pair
+        if (dataset, target) not in boot_cache:  # one resample per target test set, as for frozen
+            boot_cache[(dataset, target)] = (class_weights(y), bootstrap_counts(y))
+        weights, counts = boot_cache[(dataset, target)]
+        for K in sorted(schedule):
+            y_frozen, frozen_correct = frozen[(RL.pair_name(pair), K)]
+            if not np.array_equal(y_frozen, y):
+                raise RuntimeError(f"{RL.pair_name(pair)}: frozen and LoRA test labels differ")
+            correct = lora_correct(pair, K, schedule, seeds, lora_methods, preds_dir, y)
+            correct[FROZEN_ALPHA0] = frozen_correct[FROZEN_ALPHA0[1]]
+            for comp, a, b in comps:
+                s = summarize_comparison(*compare(correct[a], correct[b], weights, counts))
+                out.append(dict(set=name, pair=RL.pair_name(pair), K=K, comparison=comp,
+                                method_a=lora_method_label(a), method_b=lora_method_label(b), n_test=len(y),
+                                config_commit=commit,
+                                frozen_config_commit=frozen_commit if FROZEN_ALPHA0 in (a, b) else None, **s))
+    return out
+
+
+# ---------------------------------------------------------------- output
+def write_csv(rows, path, fields):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+
+
 def print_rows(rows):
+    cw = max(len(r["comparison"]) for r in rows)
     for set_name in dict.fromkeys(r["set"] for r in rows):
         print(f"\n##### {set_name} (differences in balanced-acc points; CI = test resampling only) #####")
-        print(f"{'pair':34s} {'K':>3s} {'comparison':22s} {'mean':>6s} {'pos':>4s} "
+        print(f"{'pair':34s} {'K':>3s} {'comparison':{cw}s} {'mean':>6s} {'pos':>4s} "
               f"{'seed min..max':>15s} {'95% CI':>17s}")
         for r in (r for r in rows if r["set"] == set_name):
-            print(f"{r['pair']:34s} {r['K']:3d} {r['comparison']:22s} {100 * r['mean_diff']:+6.2f} "
+            print(f"{r['pair']:34s} {r['K']:3d} {r['comparison']:{cw}s} {100 * r['mean_diff']:+6.2f} "
                   f"{r['n_positive']}/{r['n_seeds']} {100 * r['seed_min']:+7.2f}..{100 * r['seed_max']:+6.2f} "
                   f"[{100 * r['ci_low']:+6.2f}, {100 * r['ci_high']:+6.2f}]")
 
 
-def main():
+def main_frozen():
     commit = R.config_commit()
     proc = R.load_procedure()
     rows = run_set("eval", EVAL_PAIRS, proc["schedule"], R.EVAL_CSV, proc["selected_alpha"], commit)
     rows += run_set("robustness", proc["robustness"]["pairs"], proc["robustness"]["schedule"],
                     R.ROBUSTNESS_CSV, proc["selected_alpha"], commit)
-    OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        w.writeheader()
-        w.writerows(rows)
+    write_csv(rows, OUT_CSV, FIELDS)
+    print_rows(rows)
+
+
+def main_lora():
+    commit, frozen_commit = RL.config_commit(RL.CONFIG_PATH), R.config_commit()
+    proc, frozen = RL.load_procedure(), R.load_procedure()
+    rows = run_lora_set("eval", RL.LORA_PAIRS, proc["schedule"], proc["seeds"]["grid"], RL.EVAL_CSV,
+                        RL.PREDS_DIR / "eval", frozen["schedule"], R.EVAL_CSV, proc["selected_src_alpha"],
+                        commit, frozen_commit)
+    rows += run_lora_set("robustness", proc["robustness"]["pairs"], proc["robustness"]["schedule"],
+                         proc["seeds"]["robustness"], RL.ROBUSTNESS_CSV, RL.PREDS_DIR / "robustness",
+                         frozen["robustness"]["schedule"], R.ROBUSTNESS_CSV, proc["selected_src_alpha"],
+                         commit, frozen_commit)
+    write_csv(rows, LORA_OUT_CSV, LORA_FIELDS)
     print_rows(rows)
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] not in (["frozen"], ["lora"]):
+        sys.exit("usage: python -m analysis.comparisons frozen|lora")
+    if sys.argv[1] == "frozen":
+        main_frozen()
+    else:
+        main_lora()
