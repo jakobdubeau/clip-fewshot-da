@@ -4,6 +4,7 @@ data/images/
 *.jpg
 *.jpeg
 *.png
+!figures/*.png
 *.bmp
 *.webp
 *.zip
